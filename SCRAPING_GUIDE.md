@@ -1,1 +1,0 @@
-# supprimé — voir README.md
