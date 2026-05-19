@@ -1,6 +1,9 @@
 """
 Scraper Vinted via API v2 interne — curl_cffi pour bypass Datadome.
 Requis : pip install curl-cffi
+
+Référence : https://github.com/herissondev/vinted-api-wrapper
+Le paramètre correct est seller_id (et non user_id) dans /api/v2/catalog/items.
 """
 from __future__ import annotations
 import time
@@ -25,6 +28,7 @@ VINTED_DOMAINS = {
 }
 
 _BASE_HEADERS = {
+    "User-Agent":      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept":          "application/json, text/plain, */*",
     "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
     "Accept-Encoding": "gzip, deflate, br",
@@ -42,6 +46,7 @@ def _make_session(country: str = "fr") -> "cffi_requests.Session":
     session.headers.update(_BASE_HEADERS)
     session.headers["Referer"] = f"{base}/"
     session.headers["Origin"]  = base
+    session.headers["Host"]    = base.replace("https://", "")
     print("[INFO] Warm-up session (obtention cookies Datadome)...", end="", flush=True)
     try:
         session.get(base, timeout=15)
@@ -58,7 +63,6 @@ def _extract_photos(item_dict: dict) -> List[str]:
         url = ph.get("full_size_url") or ph.get("url") or ph.get("src")
         if url:
             photos.append(url)
-    # Fallback sur photo (objet unique)
     if not photos:
         ph = item_dict.get("photo") or {}
         url = ph.get("full_size_url") or ph.get("url") or ph.get("src")
@@ -122,7 +126,7 @@ def _resolve_user_id(session, base: str, username: str) -> Optional[int]:
         print(f"[OK] Profil trouvé (recherche) : {match.get('login')} (id={uid})")
         return uid
     except Exception as e:
-        print(f"[ERROR] {e}")
+        print(f"[ERROR] _resolve_user_id : {e}")
         return None
 
 
@@ -134,40 +138,48 @@ def scrape_user_items_api(
 ) -> List[ItemInput]:
     """
     Scrape les annonces d'un vendeur Vinted.
-    Stratégie :
-      1. /api/v2/users/{id}/items  (endpoint officiel vendeur)
-      2. Si 404 : /api/v2/catalog/items page par page,
-         filtre strict user.id == user_id côté client.
+    Stratégie (3 niveaux) :
+      1. /api/v2/users/{id}/items
+      2. /api/v2/catalog/items?seller_id={id}   ← paramètre correct
+      3. /api/v2/catalog/items  + filtre user.id côté client (fallback)
     """
     if not CURL_CFFI_AVAILABLE:
         print("[ERROR] curl_cffi non installé. Lance : pip install curl-cffi")
         return []
 
     base = VINTED_DOMAINS.get(country, VINTED_DOMAINS["fr"])
+    print(f"[INFO] Mode scraping vendeur : {username} ({country})")
     print(f"[INFO] Scraping vendeur '{username}' sur {base}")
     session = _make_session(country)
 
     user_id = _resolve_user_id(session, base, username)
     if user_id is None:
+        print("[ERROR] Impossible de résoudre l'user_id.")
         return []
 
     print(f"[INFO] URL profil : {base}/member/{username} — user_id={user_id}")
     time.sleep(random.uniform(delay, delay + 1.5))
 
-    # ── Tentative 1 : endpoint dédié vendeur ────────────────────────
+    # ── Stratégie 1 : endpoint dédié vendeur ───────────────────────
     results = _try_user_items_endpoint(session, base, user_id, max_items, delay)
     if results is not None:
         return results
 
-    # ── Tentative 2 : catalog avec filtrage strict user.id côté client ──
-    print(f"[INFO] Filtrage catalog côté client (user.id == {user_id})...")
+    # ── Stratégie 2 : catalog/items?seller_id= (param correct) ───────
+    print(f"[INFO] Tentative catalog/items?seller_id={user_id}...")
+    results = _scrape_catalog_seller_id(session, base, user_id, max_items, delay)
+    if results:
+        return results
+
+    # ── Stratégie 3 : catalog général + filtre côté client ──────────
+    print(f"[INFO] Fallback : filtrage catalog côté client (user.id == {user_id})...")
     return _scrape_catalog_filter_client(session, base, user_id, max_items, delay)
 
 
 def _try_user_items_endpoint(
     session, base: str, user_id: int, max_items: int, delay: float
 ) -> Optional[List[ItemInput]]:
-    """Retourne la liste si l'endpoint fonctionne, None si 404."""
+    """Retourne la liste si l'endpoint fonctionne, None si 404/403."""
     results: List[ItemInput] = []
     page = 1
     while len(results) < max_items:
@@ -177,8 +189,8 @@ def _try_user_items_endpoint(
                 params={"page": page, "per_page": 20},
                 timeout=20,
             )
-            if r.status_code == 404:
-                print(f"[WARN] /users/{user_id}/items → 404, bascule sur filtrage catalog")
+            if r.status_code in (404, 403):
+                print(f"[WARN] /users/{user_id}/items retourne {r.status_code} — fallback catalog/items?seller_id")
                 return None
             if r.status_code != 200:
                 print(f"[WARN] Page {page} → HTTP {r.status_code}, arrêt.")
@@ -200,7 +212,62 @@ def _try_user_items_endpoint(
             break
 
     final = results[:max_items]
-    print(f"[OK] {len(final)} article(s) récupéré(s) — {sum(len(i.images) for i in final)} photos au total.")
+    if final:
+        print(f"[OK] {len(final)} article(s) récupérés (endpoint direct).")
+    return final if final else None
+
+
+def _scrape_catalog_seller_id(
+    session, base: str, user_id: int, max_items: int, delay: float
+) -> List[ItemInput]:
+    """
+    Utilise le paramètre seller_id (et non user_id) dans /api/v2/catalog/items.
+    C'est le paramètre utilisé par Vinted dans les URLs de profil vendeur.
+    """
+    results: List[ItemInput] = []
+    page = 1
+
+    while len(results) < max_items:
+        try:
+            r = session.get(
+                f"{base}/api/v2/catalog/items",
+                params={
+                    "seller_id": user_id,
+                    "page":      page,
+                    "per_page":  20,
+                    "order":     "newest_first",
+                },
+                timeout=20,
+            )
+            if r.status_code != 200:
+                print(f"[WARN] catalog?seller_id → HTTP {r.status_code}")
+                break
+
+            data = r.json()
+            raw_items = data.get("items", [])
+            if not raw_items:
+                break
+
+            for it in raw_items:
+                results.append(_item_from_dict(it))
+
+            total_photos = sum(len(i.images) for i in results)
+            print(f"[INFO] Page {page} : {len(raw_items)} bruts → {len(results)} filtrés ({total_photos} photos)")
+
+            pagination = data.get("pagination", {})
+            total_pages = pagination.get("total_pages", 1)
+            if page >= total_pages or len(raw_items) < 20:
+                break
+            page += 1
+            time.sleep(random.uniform(delay, delay + 1.5))
+
+        except Exception as e:
+            print(f"[ERROR] Page {page} : {e}")
+            break
+
+    final = results[:max_items]
+    if final:
+        print(f"[OK] {len(final)} article(s) récupérés via seller_id — {sum(len(i.images) for i in final)} photos au total.")
     return final
 
 
@@ -208,27 +275,19 @@ def _scrape_catalog_filter_client(
     session, base: str, user_id: int, max_items: int, delay: float
 ) -> List[ItemInput]:
     """
-    Parcourt /catalog/items page par page et garde uniquement
-    les articles dont item['user']['id'] == user_id.
-
-    Vinted ne propose pas de paramètre vendeur fiable côté serveur,
-    donc on filtre côté client. On s'arrête quand on a assez d'articles
-    OU qu'on a parcouru 50 pages sans en trouver de nouveaux.
+    Dernier recours : catalogue général filtré côté client sur user.id.
+    S'arrête après MAX_PAGES_SANS_MATCH pages consécutives sans résultat.
     """
     results: List[ItemInput] = []
     page = 1
     pages_sans_match = 0
-    MAX_PAGES_SANS_MATCH = 10  # s'arrête après 10 pages consécutives sans match
+    MAX_PAGES_SANS_MATCH = 10
 
     while len(results) < max_items:
         try:
             r = session.get(
                 f"{base}/api/v2/catalog/items",
-                params={
-                    "page":     page,
-                    "per_page": 96,
-                    "order":    "newest_first",
-                },
+                params={"page": page, "per_page": 96, "order": "newest_first"},
                 timeout=20,
             )
             if r.status_code != 200:
@@ -246,16 +305,12 @@ def _scrape_catalog_filter_client(
                     results.append(_item_from_dict(it))
             nouveaux = len(results) - avant
 
-            if nouveaux == 0:
-                pages_sans_match += 1
-            else:
-                pages_sans_match = 0
-
+            pages_sans_match = 0 if nouveaux > 0 else pages_sans_match + 1
             total_photos = sum(len(i.images) for i in results)
             print(f"[INFO] Page {page} : {len(raw_items)} bruts → +{nouveaux} ({len(results)} filtrés, {total_photos} photos)")
 
             if pages_sans_match >= MAX_PAGES_SANS_MATCH:
-                print(f"[INFO] {MAX_PAGES_SANS_MATCH} pages consécutives sans article de toi — fin.")
+                print(f"[INFO] {MAX_PAGES_SANS_MATCH} pages sans article de toi — fin.")
                 break
 
             pagination = data.get("pagination", {})
@@ -269,7 +324,7 @@ def _scrape_catalog_filter_client(
             break
 
     final = results[:max_items]
-    print(f"[OK] {len(final)} article(s) de '{user_id}' trouvés — {sum(len(i.images) for i in final)} photos au total.")
+    print(f"[OK] {len(final)} article(s) de l'utilisateur {user_id} — {sum(len(i.images) for i in final)} photos au total.")
     return final
 
 
@@ -279,7 +334,7 @@ def scrape_catalog_api(
     max_items: int = 50,
     delay: float = 2.0,
 ) -> List[ItemInput]:
-    """Scrape le catalogue Vinted par recherche texte (analyse concurrence)."""
+    """Scrape le catalogue Vinted par recherche texte."""
     if not CURL_CFFI_AVAILABLE:
         print("[ERROR] curl_cffi non installé. Lance : pip install curl-cffi")
         return []
