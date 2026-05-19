@@ -5,15 +5,6 @@ Requis : pip install curl-cffi
 
 Fonctionne avec une IP résidentielle normale (ta connexion WiFi).
 NE fonctionne PAS depuis un serveur/datacenter ou certains VPN.
-
-Usage :
-    from core.scraper_api import scrape_user_items_api, scrape_catalog_api
-
-    # Récupérer les articles d'un vendeur (avec photos)
-    items = scrape_user_items_api("pseudo_vendeur", country="fr", max_items=50)
-
-    # Rechercher dans le catalogue
-    items = scrape_catalog_api("nike air max", country="fr", max_items=30)
 """
 from __future__ import annotations
 import time
@@ -51,10 +42,6 @@ _BASE_HEADERS = {
 
 
 def _make_session(country: str = "fr") -> "cffi_requests.Session":
-    """
-    Crée une session curl_cffi avec fingerprint TLS Chrome 131.
-    Effectue un warm-up sur la page d'accueil pour obtenir les cookies Datadome.
-    """
     base = VINTED_DOMAINS.get(country, VINTED_DOMAINS["fr"])
     session = cffi_requests.Session(impersonate="chrome131")
     session.headers.update(_BASE_HEADERS)
@@ -72,7 +59,6 @@ def _make_session(country: str = "fr") -> "cffi_requests.Session":
 
 
 def _extract_photos(item_dict: dict) -> List[str]:
-    """Extrait toutes les URLs de photos complètes d'un item JSON Vinted."""
     photos: List[str] = []
     for ph in item_dict.get("photos", []):
         url = (
@@ -86,7 +72,6 @@ def _extract_photos(item_dict: dict) -> List[str]:
 
 
 def _parse_price(raw) -> Optional[float]:
-    """Convertit n'importe quel format de prix en float."""
     if raw is None:
         return None
     try:
@@ -96,7 +81,6 @@ def _parse_price(raw) -> Optional[float]:
 
 
 def _item_from_dict(it: dict) -> ItemInput:
-    """Convertit un dict JSON Vinted en ItemInput."""
     return ItemInput(
         titre       = it.get("title", "") or "",
         description = it.get("description", "") or "",
@@ -114,61 +98,64 @@ def _item_from_dict(it: dict) -> ItemInput:
 def _resolve_user_id(session, base: str, username: str) -> Optional[int]:
     """
     Résout un pseudo Vinted en user_id.
-
-    Stratégie en 2 étapes :
-      1. Essaie /api/v2/users/{login} (endpoint direct, plus fiable)
-      2. Fallback sur /api/v2/users?search_text= avec correspondance EXACTE obligatoire
-         → JAMAIS de fallback sur users[0] pour éviter de scraper le mauvais compte.
+    Affiche des logs détaillés pour diagnostiquer les mauvaises résolutions.
     """
-    # ── Étape 1 : endpoint direct par login ──────────────────────
-    try:
-        r = session.get(
-            f"{base}/api/v2/users/{username}",
-            timeout=20,
-        )
-        if r.status_code == 200:
-            data  = r.json()
-            user  = data.get("user") or data  # selon la structure retournée
-            uid   = user.get("id")
-            login = user.get("login", username)
-            if uid and login.lower() == username.lower():
-                print(f"[OK] Profil trouvé : {login} (id={uid})")
-                return uid
-    except Exception:
-        pass  # on tente le fallback
+    username_lower = username.lower()
 
-    # ── Étape 2 : recherche texte avec correspondance exacte ─────
+    # ── Étape 1 : endpoint direct /api/v2/users/{login} ────────────
+    try:
+        r = session.get(f"{base}/api/v2/users/{username}", timeout=20)
+        print(f"[DEBUG] /api/v2/users/{username} → HTTP {r.status_code}")
+
+        if r.status_code == 200:
+            data = r.json()
+            # Vinted peut retourner {"user": {...}} ou directement {...}
+            user = data.get("user") or data
+            uid   = user.get("id")
+            login = user.get("login", "")
+            print(f"[DEBUG] Réponse directe : login='{login}', id={uid}")
+
+            if uid and login.lower() == username_lower:
+                print(f"[OK] Profil trouvé (endpoint direct) : {login} (id={uid})")
+                return uid
+            else:
+                print(f"[WARN] Endpoint direct : login '{login}' ≠ '{username}' demandé — on ne l'utilise pas.")
+    except Exception as e:
+        print(f"[DEBUG] Endpoint direct échoué : {e}")
+
+    # ── Étape 2 : recherche texte avec correspondance STRICTE ────
     try:
         r = session.get(
             f"{base}/api/v2/users",
             params={"search_text": username},
             timeout=20,
         )
+        print(f"[DEBUG] /api/v2/users?search_text={username} → HTTP {r.status_code}")
+
         if r.status_code != 200:
-            print(f"[ERROR] Réponse HTTP {r.status_code} lors de la recherche du profil.")
-            print("  💡 Essaie depuis ta connexion WiFi perso (pas un VPN/datacenter).")
+            print(f"[ERROR] HTTP {r.status_code} — Datadome actif ou IP bloquée.")
             return None
 
         users = r.json().get("users", [])
+        print(f"[DEBUG] {len(users)} résultat(s) : {[u.get('login') for u in users[:5]]}")
 
-        # Correspondance STRICTE uniquement — jamais de users[0] par défaut
+        # Correspondance STRICTE — jamais de fallback sur users[0]
         match = next(
-            (u for u in users if u.get("login", "").lower() == username.lower()),
+            (u for u in users if u.get("login", "").lower() == username_lower),
             None,
         )
 
         if not match:
-            # Affiche les logins trouvés pour aider au débogage
-            found_logins = [u.get("login", "?") for u in users[:5]]
             print(f"[ERROR] Aucune correspondance exacte pour '{username}'.")
-            if found_logins:
-                print(f"  Comptes similaires trouvés : {', '.join(found_logins)}")
-                print(f"  👉 Vérifie l'orthographe exacte de ton pseudo Vinted.")
+            found = [u.get("login", "?") for u in users[:5]]
+            if found:
+                print(f"  Comptes similaires : {', '.join(found)}")
+                print(f"  👉 Vérifie l'orthographe exacte de ton pseudo sur vinted.fr/member/haifachkon")
             return None
 
         uid   = match["id"]
         login = match.get("login", username)
-        print(f"[OK] Profil trouvé : {login} (id={uid})")
+        print(f"[OK] Profil trouvé (recherche) : {login} (id={uid})")
         return uid
 
     except Exception as e:
@@ -183,15 +170,8 @@ def scrape_user_items_api(
     delay: float = 2.0,
 ) -> List[ItemInput]:
     """
-    Scrape les annonces d'un vendeur Vinted via l'API v2 interne.
-    Utilise /catalog/items?user_id= (endpoint actif en 2026).
-    /users/{id}/items est mort → 404.
-
-    Args:
-        username  : pseudo du vendeur Vinted (doit être exact)
-        country   : code pays (fr/be/es/de/it/nl/pl)
-        max_items : nombre max d'articles à récupérer
-        delay     : délai de base entre requêtes (secondes)
+    Scrape les annonces d'un vendeur Vinted via /catalog/items?user_id=
+    (endpoint actif en 2026 — /users/{id}/items retourne 404).
     """
     if not CURL_CFFI_AVAILABLE:
         print("[ERROR] curl_cffi non installé. Lance : pip install curl-cffi")
@@ -202,15 +182,16 @@ def scrape_user_items_api(
 
     session = _make_session(country)
 
-    # ── Étape 1 : résoudre le pseudo → user_id ────────────────
     user_id = _resolve_user_id(session, base, username)
     if user_id is None:
         return []
 
+    # Vérification supplémentaire : confirme l'URL du profil
+    print(f"[INFO] URL profil : {base}/member/{username} — user_id={user_id}")
+    print(f"[INFO] Si ce n'est pas ton compte, vérifie ton pseudo exact sur Vinted.")
+
     time.sleep(random.uniform(delay, delay + 1.5))
 
-    # ── Étape 2 : /catalog/items?user_id= (endpoint actif) ───
-    # NOTE : /api/v2/users/{id}/items retourne 404 depuis 2025.
     results: List[ItemInput] = []
     page     = 1
     per_page = min(max_items, 20)
@@ -269,12 +250,6 @@ def scrape_catalog_api(
     """
     Scrape le catalogue Vinted par recherche texte.
     Utile pour analyser la concurrence sur un article donné.
-
-    Args:
-        search_text : texte de recherche (ex: "nike air max 42")
-        country     : code pays
-        max_items   : nombre max de résultats
-        delay       : délai de base entre requêtes
     """
     if not CURL_CFFI_AVAILABLE:
         print("[ERROR] curl_cffi non installé. Lance : pip install curl-cffi")
