@@ -1,11 +1,18 @@
 """
-Client Gemini AI — génère titres et descriptions optimisées.
+Client Gemini AI — génère titres ET description en un seul appel par article.
 Clé API gratuite sur : https://aistudio.google.com/app/apikey
+
+Modèle : gemini-2.0-flash  →  15 req/min en Free Tier (vs 5 pour 2.5-flash)
+Stratégie : 1 seul prompt par article (titres + description ensemble)
+             + délai automatique pour rester sous la limite.
 """
 
 from __future__ import annotations
 import os
-from typing import List, Optional
+import time
+import json
+import re
+from typing import List, Optional, Tuple
 
 try:
     from google import genai
@@ -15,9 +22,12 @@ except ImportError:
 
 from .models import ItemInput
 
+# Modèle et délai calibrés pour le Free Tier
+_MODEL       = "gemini-2.0-flash"
+_DELAY_SEC   = 5.0   # 5s entre articles = max 12 req/min < limite 15 req/min
+
 
 def _get_client() -> Optional[object]:
-    """Crée et retourne un client Gemini configuré."""
     key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key or not GEMINI_AVAILABLE:
         return None
@@ -28,24 +38,26 @@ def _get_client() -> Optional[object]:
         return None
 
 
-def gemini_rewrite_description(
+def gemini_analyze_item(
     item: ItemInput,
     brand: str,
     category: str,
-) -> Optional[str]:
+) -> Tuple[Optional[List[str]], Optional[str]]:
     """
-    Génère une description Vinted optimisée via Gemini.
-    Retourne None si Gemini n'est pas disponible ou si erreur.
+    Génère titres + description en UN SEUL appel API Gemini.
+    Retourne (titres, description) — l'un ou l'autre peut être None si erreur.
+
+    Remplace les 2 fonctions séparées gemini_build_titles / gemini_rewrite_description
+    qui doublaient la consommation de quota.
     """
     client = _get_client()
     if not client:
-        return None
+        return None, None
 
-    prompt = f"""
-Tu es un expert en vente de vêtements sur Vinted.
-Rédige une description de vente accrocheuse, courte (max 180 mots), 
-naturelle et honnête pour cet article :
+    prompt = f"""Tu es un expert en vente de vêtements sur Vinted.
+Analyse cet article et génère en UNE SEULE réponse JSON :
 
+Article :
 - Marque : {brand}
 - Catégorie : {category}
 - État : {item.etat or 'non précisé'}
@@ -53,23 +65,77 @@ naturelle et honnête pour cet article :
 - Titre actuel : {item.titre}
 - Description actuelle : {item.description or 'aucune'}
 
-Règles :
-1. Commence par un emoji accrocheur
-2. Mets en valeur la marque et l'état
-3. Ajoute 3-4 mots-clés tendance Vinted naturellement intégrés
-4. Termine par une invitation à faire une offre
-5. Ton conversationnel, pas robotique
-6. Uniquement en français
-"""
-    try:
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt
-        )
-        return response.text.strip()
-    except Exception as e:
-        print(f"⚠️  Gemini erreur description : {e}")
-        return None
+Réponds UNIQUEMENT avec ce JSON (sans markdown, sans texte autour) :
+{{
+  "titres": [
+    "titre optimisé 1 (max 80 caractères, marque + type + état + mot-clé tendance)",
+    "titre optimisé 2",
+    "titre optimisé 3"
+  ],
+  "description": "description accrocheuse max 180 mots, commence par un emoji, ton conversationnel, termine par une invitation à faire une offre, uniquement en français"
+}}"""
+
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            response = client.models.generate_content(
+                model=_MODEL,
+                contents=prompt,
+            )
+            raw = response.text.strip()
+
+            # Nettoie les balises markdown si présentes
+            raw = re.sub(r"^```(?:json)?\s*", "", raw)
+            raw = re.sub(r"\s*```$", "", raw)
+
+            data    = json.loads(raw)
+            titres  = data.get("titres", [])
+            desc    = data.get("description", "").strip()
+
+            titres = [t.strip() for t in titres if t.strip()][:3]
+            return titres or None, desc or None
+
+        except json.JSONDecodeError:
+            # Gemini a répondu mais pas en JSON valide — on extrait ce qu'on peut
+            lines = [l.strip() for l in raw.splitlines() if l.strip()]
+            titres = [l for l in lines if len(l) <= 80][:3]
+            return titres or None, None
+
+        except Exception as e:
+            err = str(e)
+            # Rate limit → attend le délai suggéré puis réessaie
+            if "429" in err or "RESOURCE_EXHAUSTED" in err:
+                wait = _extract_retry_delay(err)
+                print(f"⚠️  Gemini quota — attente {wait}s (tentative {attempt+1}/{max_retries})")
+                time.sleep(wait)
+            elif "503" in err or "UNAVAILABLE" in err:
+                print(f"⚠️  Gemini indisponible — attente 10s (tentative {attempt+1}/{max_retries})")
+                time.sleep(10)
+            else:
+                print(f"⚠️  Gemini erreur : {e}")
+                return None, None
+
+    print("⚠️  Gemini : quota dépassé sur tous les essais, article ignoré.")
+    return None, None
+
+
+def _extract_retry_delay(error_str: str, default: float = 65.0) -> float:
+    """Extrait le retryDelay depuis le message d'erreur Gemini."""
+    match = re.search(r"retryDelay['\"]:\s*['\"](\d+)", error_str)
+    if match:
+        return float(match.group(1)) + 2
+    return default
+
+
+def gemini_rewrite_description(
+    item: ItemInput,
+    brand: str,
+    category: str,
+) -> Optional[str]:
+    """Compatibilité ascendante — utilise le nouvel appel unique."""
+    _, desc = gemini_analyze_item(item, brand, category)
+    time.sleep(_DELAY_SEC)
+    return desc
 
 
 def gemini_build_titles(
@@ -77,43 +143,11 @@ def gemini_build_titles(
     brand: str,
     category: str,
 ) -> Optional[List[str]]:
-    """
-    Génère 3 titres SEO optimisés via Gemini.
-    Retourne None si Gemini n'est pas disponible.
-    """
-    client = _get_client()
-    if not client:
-        return None
-
-    prompt = f"""
-Tu es un expert SEO pour Vinted.
-Génère exactement 3 titres d'annonce optimisés pour cet article.
-
-- Marque : {brand}
-- Catégorie : {category}
-- État : {item.etat or 'non précisé'}
-- Titre actuel : {item.titre}
-- Description : {item.description or 'aucune'}
-
-Règles :
-1. Maximum 80 caractères par titre
-2. Inclure : marque + type vêtement + état + 1 mot-clé tendance
-3. Pas de majuscules excessives
-4. Varier les formulations
-5. Format de réponse : une ligne par titre, sans numérotation ni tiret
-"""
-    try:
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt
-        )
-        lines = [l.strip() for l in response.text.strip().splitlines() if l.strip()]
-        return lines[:3] if lines else None
-    except Exception as e:
-        print(f"⚠️  Gemini erreur titres : {e}")
-        return None
+    """Compatibilité ascendante — utilise le nouvel appel unique."""
+    titres, _ = gemini_analyze_item(item, brand, category)
+    time.sleep(_DELAY_SEC)
+    return titres
 
 
 def gemini_available() -> bool:
-    """Vérifie si Gemini est configuré et utilisable."""
     return bool(os.getenv("GEMINI_API_KEY", "").strip()) and GEMINI_AVAILABLE
