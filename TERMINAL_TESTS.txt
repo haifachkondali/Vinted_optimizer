@@ -1,0 +1,103 @@
+"""
+Guide rapide de test du scraper API v2 dans le terminal
+
+Exécute ces commandes pour tester progressivement.
+"""
+
+# ═════════════════════════════════════════════════════════════
+# TEST 1: Vérifier l'import
+# ═════════════════════════════════════════════════════════════
+python -c "
+from core.scraper_api_v2 import VintedAPIv2
+print('✅ Module importé avec succès')
+"
+
+
+# ═════════════════════════════════════════════════════════════
+# TEST 2: Créer une session
+# ═════════════════════════════════════════════════════════════
+python -c "
+from core.scraper_api_v2 import VintedAPIv2
+scraper = VintedAPIv2(country='fr')
+print(f'✅ Session créée')
+print(f'   Base URL: {scraper.base_url}')
+print(f'   API URL: {scraper.api_url}')
+"
+
+
+# ═════════════════════════════════════════════════════════════
+# TEST 3: Tester avec un seller_id réel (A REMPLACER)
+# ═════════════════════════════════════════════════════════════
+python -c "
+from core.scraper_api_v2 import VintedAPIv2
+
+# À remplacer par un seller_id réel
+seller_id = 123456789
+
+scraper = VintedAPIv2(country='fr')
+user = scraper.get_user_by_id(seller_id)
+
+if user:
+    print(f'✅ Utilisateur trouvé:')
+    print(f'   Nom: {user.get(\"login\")}')
+    print(f'   ID: {user.get(\"id\")}')
+    print(f'   Followers: {user.get(\"followers_count\", 0)}')
+else:
+    print(f'❌ Utilisateur {seller_id} non trouvé')
+"
+
+
+# ═════════════════════════════════════════════════════════════
+# TEST 4: Récupérer quelques articles
+# ═════════════════════════════════════════════════════════════
+python -c "
+from core.scraper_api_v2 import VintedAPIv2
+
+seller_id = 123456789  # À remplacer
+scraper = VintedAPIv2(country='fr')
+items = scraper.get_user_items(seller_id, max_items=5)
+
+print(f'✅ {len(items)} articles trouvés')
+for i, item in enumerate(items[:3], 1):
+    print(f'   {i}. {item.get(\"title\", \"N/A\")[:50]}')
+"
+
+
+# ═════════════════════════════════════════════════════════════
+# TEST 5: Scraper complet + sauvegarde
+# ═════════════════════════════════════════════════════════════
+python -c "
+from core.scraper_api_v2 import VintedAPIv2
+
+seller_id = 123456789  # À remplacer
+scraper = VintedAPIv2(country='fr')
+result = scraper.scrape_seller(seller_id, max_items=10)
+
+if result:
+    print(f'✅ Scrape réussi')
+    print(f'   Vendeur: {result[\"user\"].get(\"login\")}')
+    print(f'   Articles: {result[\"item_count\"]}')
+    
+    # Sauvegarder
+    filepath = scraper.save_results(result)
+    print(f'   Fichier: {filepath}')
+"
+
+
+# ═════════════════════════════════════════════════════════════
+# TEST 6: Exécuter la suite de tests complète
+# ═════════════════════════════════════════════════════════════
+python test_scraper_api_v2.py
+
+
+# ═════════════════════════════════════════════════════════════
+# TEST 7: Mode interactif (pour explorer)
+# ═════════════════════════════════════════════════════════════
+python
+>>> from core.scraper_api_v2 import VintedAPIv2
+>>> scraper = VintedAPIv2(country='fr')
+>>> # Chercher un utilisateur
+>>> user = scraper.get_user_by_id(123456789)
+>>> print(user)
+>>> # Quitter
+>>> exit()

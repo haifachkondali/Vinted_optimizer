@@ -116,15 +116,46 @@ def parse_items_html(html_content: str) -> List[ItemInput]:
             item_data[prop] = unescape(value.strip())
 
         # ── Photos : toutes les <img> dans la cellule ─────────
-        img_srcs = re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', cell)
-        # Filtrer les icônes/logos (trop petites URLs génériques)
-        images = [
-            unescape(src) for src in img_srcs
-            if not any(skip in src.lower() for skip in [
+        # Chercher les images par plusieurs méthodes (src, data-src, data-lazy-src, etc.)
+        img_srcs = []
+        
+        # Méthode 1 : src standard
+        img_srcs.extend(re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', cell))
+        
+        # Méthode 2 : data-src (lazy loading)
+        img_srcs.extend(re.findall(r'<img[^>]+data-src=["\']([^"\']+)["\']', cell))
+        
+        # Méthode 3 : data-lazy-src (lazy loading alternatif)
+        img_srcs.extend(re.findall(r'<img[^>]+data-lazy-src=["\']([^"\']+)["\']', cell))
+        
+        # Méthode 4 : srcset en priorité (WebP, etc)
+        srcset_matches = re.findall(r'<img[^>]+srcset=["\']([^"\']+)["\']', cell)
+        for srcset in srcset_matches:
+            # Extraire la première URL du srcset (avant la virgule et résolution)
+            first_url = srcset.split(',')[0].strip().split()[0]
+            if first_url:
+                img_srcs.append(first_url)
+        
+        # Méthode 5 : attributs personnalisés vinted
+        img_srcs.extend(re.findall(r'<img[^>]+data-photo-url=["\']([^"\']+)["\']', cell))
+        img_srcs.extend(re.findall(r'<img[^>]+data-image=["\']([^"\']+)["\']', cell))
+        
+        # Filtrer les icônes/logos et dédupliquer
+        images = []
+        seen = set()
+        for src in img_srcs:
+            src = unescape(src)
+            # Vérifier que ce n'est pas une icône/logo
+            if any(skip in src.lower() for skip in [
                 'logo', 'icon', 'avatar', 'sprite', 'flag', 'badge',
-                'placeholder', '1x1', 'pixel'
-            ])
-        ]
+                'placeholder', '1x1', 'pixel', 'ui-', '/ui/'
+            ]):
+                continue
+            # Dédupliquer
+            if src not in seen:
+                images.append(src)
+                seen.add(src)
+        
         item_data['images'] = images
 
         # ── Ne garder que si on a un titre ───────────────────

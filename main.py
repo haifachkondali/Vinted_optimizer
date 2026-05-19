@@ -21,6 +21,10 @@ from pathlib import Path
 from typing import Optional
 import traceback
 
+# Charge les variables d'environnement depuis .env
+from dotenv import load_dotenv
+load_dotenv()
+
 import typer
 from rich.console import Console
 from rich.progress import track
@@ -30,6 +34,7 @@ from core.analyser import analyse_item
 from core.models import ItemInput
 from core.reporter import save_reports
 from core.scraper import scrape_user_items
+from core.scraper_cloudscraper import scrape_user_items_cloudscraper
 from core.html_parser import load_from_export_folder, load_from_zip
 
 app = typer.Typer(help="Vinted Optimizer - Pipeline d'optimisation d'annonces")
@@ -57,6 +62,8 @@ def run(
     max_items: int = typer.Option(20, "--max", "-m", help="Nombre max d'articles"),
     delay: float = typer.Option(1.5, "--delay", "-d", help="Délai entre requêtes (secondes)"),
     country: str = typer.Option("fr", "--country", "-c", help="Pays Vinted (fr/be/es/de/it)"),
+    cloudscraper_mode: bool = typer.Option(False, "--cloudscraper", "--cs",
+        help="Utiliser cloudscraper au lieu de vinted_scraper (mieux pour contourner les blocages)"),
 
     # ── Sortie ────────────────────────────────────────────────
     output: Path = typer.Option(Path("output_vinted"), "--output", "-o",
@@ -90,7 +97,11 @@ def run(
 
         elif user:
             console.print(f"[cyan][INFO] Mode scraping : {user}[/cyan]")
-            items = scrape_user_items(user, country=country, max_items=max_items, delay=delay)
+            if cloudscraper_mode:
+                console.print(f"[cyan][INFO] Utilisation de cloudscraper (plus robuste)[/cyan]")
+                items = scrape_user_items_cloudscraper(user, country=country, max_items=max_items, delay=delay)
+            else:
+                items = scrape_user_items(user, country=country, max_items=max_items, delay=delay)
     except Exception as e:
         console.print(f"[bold red][ERROR] Erreur lors du chargement : {e}[/bold red]")
         if "--debug" in sys.argv:

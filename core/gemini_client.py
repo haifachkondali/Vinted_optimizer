@@ -8,7 +8,7 @@ import os
 from typing import List, Optional
 
 try:
-    import google.generativeai as genai
+    from google import genai
     GEMINI_AVAILABLE = True
 except ImportError:
     GEMINI_AVAILABLE = False
@@ -17,11 +17,15 @@ from .models import ItemInput
 
 
 def _get_client() -> Optional[object]:
+    """Crée et retourne un client Gemini configuré."""
     key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key or not GEMINI_AVAILABLE:
         return None
-    genai.configure(api_key=key)
-    return genai.GenerativeModel("gemini-1.5-flash")
+    try:
+        return genai.Client(api_key=key)
+    except Exception as e:
+        print(f"⚠️  Erreur création client Gemini : {e}")
+        return None
 
 
 def gemini_rewrite_description(
@@ -33,8 +37,8 @@ def gemini_rewrite_description(
     Génère une description Vinted optimisée via Gemini.
     Retourne None si Gemini n'est pas disponible ou si erreur.
     """
-    model = _get_client()
-    if not model:
+    client = _get_client()
+    if not client:
         return None
 
     prompt = f"""
@@ -58,7 +62,10 @@ Règles :
 6. Uniquement en français
 """
     try:
-        response = model.generate_content(prompt)
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt
+        )
         return response.text.strip()
     except Exception as e:
         print(f"⚠️  Gemini erreur description : {e}")
@@ -74,8 +81,8 @@ def gemini_build_titles(
     Génère 3 titres SEO optimisés via Gemini.
     Retourne None si Gemini n'est pas disponible.
     """
-    model = _get_client()
-    if not model:
+    client = _get_client()
+    if not client:
         return None
 
     prompt = f"""
@@ -96,7 +103,10 @@ Règles :
 5. Format de réponse : une ligne par titre, sans numérotation ni tiret
 """
     try:
-        response = model.generate_content(prompt)
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt
+        )
         lines = [l.strip() for l in response.text.strip().splitlines() if l.strip()]
         return lines[:3] if lines else None
     except Exception as e:

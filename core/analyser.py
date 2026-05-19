@@ -1,4 +1,5 @@
 from __future__ import annotations
+import re
 from typing import Dict, Any, List, Optional
 from .models import ItemInput, AnalysisOutput
 from .constants import STATE_BOOST, HIGH_DEMAND, MID_DEMAND
@@ -13,25 +14,32 @@ from .gemini_client import (
 
 # ─── Scoring attractivité ──────────────────────────────────────
 def attractiveness_score(item: ItemInput, brand: str, category: str) -> float:
-    """Score d'attractivité 0–10 basé sur marque, prix, état, description, photos."""
+    """Score d'attractivité 0–10 basé sur marque, prix, état, description, photos (optimized)."""
     score = 4.5
+    
+    # Brand boost (avoid lowercasing multiple times)
     b = brand.lower()
     if b in HIGH_DEMAND:   score += 1.6
     elif b in MID_DEMAND:  score += 0.8
 
+    # Prix boost
     if item.prix_actuel is not None:
         if item.prix_actuel <= 10:   score += 1.4
         elif item.prix_actuel <= 20: score += 1.1
         elif item.prix_actuel <= 35: score += 0.8
         elif item.prix_actuel <= 60: score += 0.3
 
-    score += STATE_BOOST.get((item.etat or "").lower(), 0.0)
+    # État boost
+    etat_lower = (item.etat or "").lower()
+    score += STATE_BOOST.get(etat_lower, 0.0)
 
+    # Description length
     desc_len = len(clean_text(item.description))
     if desc_len > 200:   score += 0.8
     elif desc_len > 100: score += 0.5
     elif desc_len > 50:  score += 0.2
 
+    # Photos count
     nb_photos = len(item.images)
     if nb_photos >= 5:   score += 1.0
     elif nb_photos >= 3: score += 0.7
@@ -56,7 +64,6 @@ def build_titles(item: ItemInput, brand: str, category: str) -> List[str]:
 
     # Cherche taille dans le titre/description
     taille_match = None
-    import re
     for text in [item.titre, item.description]:
         m = re.search(r'\b(XS|S|M|L|XL|XXL|\d{2,3})\b', text or "", re.IGNORECASE)
         if m:
@@ -201,16 +208,17 @@ def compute_global_score(
     titre: str,
     prix: Optional[float]
 ) -> Dict[str, Any]:
-    # SEO titre
-    titre_clean = clean_text(titre)
-    if len(titre_clean) >= 30:   seo = 8.5
-    elif len(titre_clean) >= 15: seo = 6.5
-    else:                         seo = 4.0
+    """Compute all scores in one pass (optimized)."""
+    # SEO titre (fast lookup)
+    titre_len = len(clean_text(titre))
+    seo = 8.5 if titre_len >= 30 else (6.5 if titre_len >= 15 else 4.0)
 
     # Score pricing
     pricing = 7.5 if prix is not None else 4.5
 
-    conversion = round((attract + seo + pricing + photo_score) / 4, 1)
+    # Calcul une seule fois les moyennes
+    mean_score = (attract + seo + pricing + photo_score) / 4
+    conversion = round(mean_score, 1)
     global_score = round((attract + photo_score + seo + pricing + conversion) / 5, 1)
 
     return {

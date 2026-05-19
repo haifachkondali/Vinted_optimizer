@@ -26,6 +26,10 @@ pip install -r requirements.txt
 ```bash
 python main.py --user TON_PSEUDO_VINTED
 python main.py --user TON_PSEUDO_VINTED --max 30 --delay 2.0
+
+# 🆕 Utiliser cloudscraper (plus robuste, contourne les blocages Vinted)
+python main.py --user TON_PSEUDO_VINTED --cloudscraper
+python main.py --user TON_PSEUDO_VINTED --cs --max 10  # raccourci: --cs
 ```
 
 ### Mode fichier JSON (si scraping bloqué)
@@ -41,7 +45,64 @@ python main.py --file input_vinted.json
 | `--max` | Nombre max d'articles | 20 |
 | `--delay` | Délai entre requêtes (s) | 1.5 |
 | `--country` | Pays Vinted (fr/be/es/de) | fr |
+| `--cloudscraper` / `--cs` | Utiliser cloudscraper (mieux que vinted_scraper) | désactivé |
 | `--output` | Dossier de sortie | output_vinted/ |
+
+## ⚠️ Problèmes de scraping courants
+
+### 🆕 Le scraping classique bloqué ? Essaie cloudscraper !
+
+Si tu reçois des timeouts ou blocages avec le scraping normal :
+
+```bash
+# ✅ Utilise cloudscraper (basé sur Gertje823/Vinted-Scraper)
+python main.py --user TON_PSEUDO --cloudscraper --max 5
+
+# Pour les premiers tests
+python main.py --user TON_PSEUDO --cs --max 3
+```
+
+**Avantages de cloudscraper :**
+- ✅ Contourne les protections Cloudflare de Vinted
+- ✅ API directe plus fiable
+- ✅ Détecte mieux les images
+- ✅ Plus rapide
+
+**Nécessite :** cloudscraper (installé automatiquement avec `pip install -r requirements.txt`)
+
+---
+
+### Le scraping ne démarre pas ou s'arrête après "Recherche d'articles..."
+
+**Causes possibles :**
+- ❌ Vinted bloque les scrapers automatiques
+- ❌ Problème de connexion réseau
+- ❌ Timeout réseau (> 30 secondes)
+
+**Solutions à essayer (dans l'ordre) :**
+
+```bash
+# 1️⃣ Augmenter le délai (slowing down)
+python main.py --user TON_PSEUDO --delay 5.0
+
+# 2️⃣ Utiliser un VPN pour changer d'IP
+# (Installez un client VPN et connectez-vous)
+
+# 3️⃣ Utiliser l'export RGPD à la place (plus fiable)
+# Paramètres Vinted → Confidentialité → Gérer les données du compte
+python main.py --export-zip ./vinted_export.zip
+
+# 4️⃣ Utiliser le mode fichier JSON (sans scraping)
+# Créer input_vinted.json avec tes articles (voir format ci-dessous)
+python main.py --file input_vinted.json
+```
+
+### La photo n'est pas détectée pendant le scraping
+
+Si l'analyse dit "0 photo" mais tu en as uploadé :
+- ✅ Utilise l'**export RGPD** (plus fiable pour extraire les photos)
+- ✅ Ou ajoute les `images` manuellement dans le JSON
+
 
 ## Format du fichier JSON (mode --file)
 
