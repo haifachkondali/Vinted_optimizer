@@ -111,6 +111,41 @@ def _item_from_dict(it: dict) -> ItemInput:
     )
 
 
+def _resolve_user_id(session, base: str, username: str) -> Optional[int]:
+    """
+    Résout un pseudo Vinted en user_id via /api/v2/users.
+    Retourne None si introuvable ou erreur réseau.
+    """
+    try:
+        r = session.get(
+            f"{base}/api/v2/users",
+            params={"search_text": username},
+            timeout=20,
+        )
+        if r.status_code != 200:
+            print(f"[ERROR] Réponse HTTP {r.status_code} lors de la recherche du profil.")
+            print("  💡 Essaie depuis ta connexion WiFi perso (pas un VPN/datacenter).")
+            return None
+
+        users = r.json().get("users", [])
+        match = next(
+            (u for u in users if u.get("login", "").lower() == username.lower()),
+            users[0] if users else None,
+        )
+        if not match:
+            print(f"[ERROR] Utilisateur '{username}' introuvable.")
+            return None
+
+        uid   = match["id"]
+        login = match.get("login", username)
+        print(f"[OK] Profil trouvé : {login} (id={uid})")
+        return uid
+
+    except Exception as e:
+        print(f"[ERROR] Erreur recherche profil : {e}")
+        return None
+
+
 def scrape_user_items_api(
     username: str,
     country: str = "fr",
@@ -119,16 +154,14 @@ def scrape_user_items_api(
 ) -> List[ItemInput]:
     """
     Scrape les annonces d'un vendeur Vinted via l'API v2 interne.
-    Retourne les articles AVEC photos, prix, état, marque.
+    Utilise /catalog/items?user_id= (endpoint actif en 2026).
+    /users/{id}/items est mort → 404.
 
     Args:
         username  : pseudo du vendeur Vinted
         country   : code pays (fr/be/es/de/it/nl/pl)
         max_items : nombre max d'articles à récupérer
         delay     : délai de base entre requêtes (secondes)
-
-    Returns:
-        Liste d'ItemInput prêts à être analysés.
     """
     if not CURL_CFFI_AVAILABLE:
         print("[ERROR] curl_cffi non installé. Lance : pip install curl-cffi")
@@ -140,50 +173,32 @@ def scrape_user_items_api(
     session = _make_session(country)
 
     # ── Étape 1 : résoudre le pseudo → user_id ────────────────
-    user_id: Optional[int] = None
-    try:
-        r = session.get(
-            f"{base}/api/v2/users",
-            params={"search_text": username},
-            timeout=20,
-        )
-        if r.status_code != 200:
-            print(f"[ERROR] Réponse HTTP {r.status_code} — Datadome actif ou IP bloquée.")
-            print("  💡 Essaie depuis ta connexion WiFi perso (pas un VPN/datacenter).")
-            return []
-
-        users = r.json().get("users", [])
-        # Cherche d'abord la correspondance exacte
-        match = next(
-            (u for u in users if u.get("login", "").lower() == username.lower()),
-            users[0] if users else None,
-        )
-        if not match:
-            print(f"[ERROR] Utilisateur '{username}' introuvable sur vinted.{country}.")
-            return []
-
-        user_id = match["id"]
-        login   = match.get("login", username)
-        print(f"[OK] Profil trouvé : {login} (id={user_id})")
-
-    except Exception as e:
-        print(f"[ERROR] Erreur recherche profil : {e}")
+    user_id = _resolve_user_id(session, base, username)
+    if user_id is None:
         return []
 
     time.sleep(random.uniform(delay, delay + 1.5))
 
-    # ── Étape 2 : récupérer les articles page par page ────────
+    # ── Étape 2 : /catalog/items?user_id= (endpoint actif) ───
+    # NOTE : /api/v2/users/{id}/items retourne 404 depuis 2025.
+    # Le seul endpoint qui fonctionne est /catalog/items avec user_id.
     results: List[ItemInput] = []
-    page = 1
-    per_page = min(max_items, 20)  # Vinted limite à 20/page
+    page     = 1
+    per_page = min(max_items, 20)
 
     while len(results) < max_items:
         try:
             r = session.get(
-                f"{base}/api/v2/users/{user_id}/items",
-                params={"page": page, "per_page": per_page},
+                f"{base}/api/v2/catalog/items",
+                params={
+                    "user_id":  user_id,
+                    "page":     page,
+                    "per_page": per_page,
+                    "order":    "newest_first",
+                },
                 timeout=20,
             )
+
             if r.status_code != 200:
                 print(f"[WARN] Page {page} → HTTP {r.status_code}, arrêt.")
                 break
@@ -191,6 +206,7 @@ def scrape_user_items_api(
             data      = r.json()
             raw_items = data.get("items", [])
             if not raw_items:
+                print(f"[INFO] Page {page} vide — fin de la pagination.")
                 break
 
             for it in raw_items:
@@ -209,7 +225,7 @@ def scrape_user_items_api(
             print(f"[ERROR] Page {page} : {e}")
             break
 
-    final = results[:max_items]
+    final        = results[:max_items]
     total_photos = sum(len(i.images) for i in final)
     print(f"[OK] {len(final)} article(s) récupéré(s) — {total_photos} photos au total.")
     return final
@@ -230,9 +246,6 @@ def scrape_catalog_api(
         country     : code pays
         max_items   : nombre max de résultats
         delay       : délai de base entre requêtes
-
-    Returns:
-        Liste d'ItemInput prêts à être analysés.
     """
     if not CURL_CFFI_AVAILABLE:
         print("[ERROR] curl_cffi non installé. Lance : pip install curl-cffi")
@@ -282,7 +295,7 @@ def scrape_catalog_api(
             print(f"[ERROR] {e}")
             break
 
-    final = results[:max_items]
+    final        = results[:max_items]
     total_photos = sum(len(i.images) for i in final)
     print(f"[OK] {len(final)} résultat(s) — {total_photos} photos au total.")
     return final
