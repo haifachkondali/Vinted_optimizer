@@ -113,9 +113,31 @@ def _item_from_dict(it: dict) -> ItemInput:
 
 def _resolve_user_id(session, base: str, username: str) -> Optional[int]:
     """
-    Résout un pseudo Vinted en user_id via /api/v2/users.
-    Retourne None si introuvable ou erreur réseau.
+    Résout un pseudo Vinted en user_id.
+
+    Stratégie en 2 étapes :
+      1. Essaie /api/v2/users/{login} (endpoint direct, plus fiable)
+      2. Fallback sur /api/v2/users?search_text= avec correspondance EXACTE obligatoire
+         → JAMAIS de fallback sur users[0] pour éviter de scraper le mauvais compte.
     """
+    # ── Étape 1 : endpoint direct par login ──────────────────────
+    try:
+        r = session.get(
+            f"{base}/api/v2/users/{username}",
+            timeout=20,
+        )
+        if r.status_code == 200:
+            data  = r.json()
+            user  = data.get("user") or data  # selon la structure retournée
+            uid   = user.get("id")
+            login = user.get("login", username)
+            if uid and login.lower() == username.lower():
+                print(f"[OK] Profil trouvé : {login} (id={uid})")
+                return uid
+    except Exception:
+        pass  # on tente le fallback
+
+    # ── Étape 2 : recherche texte avec correspondance exacte ─────
     try:
         r = session.get(
             f"{base}/api/v2/users",
@@ -128,12 +150,20 @@ def _resolve_user_id(session, base: str, username: str) -> Optional[int]:
             return None
 
         users = r.json().get("users", [])
+
+        # Correspondance STRICTE uniquement — jamais de users[0] par défaut
         match = next(
             (u for u in users if u.get("login", "").lower() == username.lower()),
-            users[0] if users else None,
+            None,
         )
+
         if not match:
-            print(f"[ERROR] Utilisateur '{username}' introuvable.")
+            # Affiche les logins trouvés pour aider au débogage
+            found_logins = [u.get("login", "?") for u in users[:5]]
+            print(f"[ERROR] Aucune correspondance exacte pour '{username}'.")
+            if found_logins:
+                print(f"  Comptes similaires trouvés : {', '.join(found_logins)}")
+                print(f"  👉 Vérifie l'orthographe exacte de ton pseudo Vinted.")
             return None
 
         uid   = match["id"]
@@ -158,7 +188,7 @@ def scrape_user_items_api(
     /users/{id}/items est mort → 404.
 
     Args:
-        username  : pseudo du vendeur Vinted
+        username  : pseudo du vendeur Vinted (doit être exact)
         country   : code pays (fr/be/es/de/it/nl/pl)
         max_items : nombre max d'articles à récupérer
         delay     : délai de base entre requêtes (secondes)
@@ -181,7 +211,6 @@ def scrape_user_items_api(
 
     # ── Étape 2 : /catalog/items?user_id= (endpoint actif) ───
     # NOTE : /api/v2/users/{id}/items retourne 404 depuis 2025.
-    # Le seul endpoint qui fonctionne est /catalog/items avec user_id.
     results: List[ItemInput] = []
     page     = 1
     per_page = min(max_items, 20)
