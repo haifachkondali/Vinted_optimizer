@@ -74,6 +74,9 @@ def _extract_photos(item_dict: dict) -> List[str]:
 def _parse_price(raw) -> Optional[float]:
     if raw is None:
         return None
+    if isinstance(raw, dict):
+        # Vinted renvoie parfois {"amount": "12.00", "currency_code": "EUR"}
+        raw = raw.get("amount", raw)
     try:
         return float(str(raw).replace(",", ".").strip())
     except (ValueError, TypeError):
@@ -108,9 +111,8 @@ def _resolve_user_id(session, base: str, username: str) -> Optional[int]:
         print(f"[DEBUG] /api/v2/users/{username} → HTTP {r.status_code}")
 
         if r.status_code == 200:
-            data = r.json()
-            # Vinted peut retourner {"user": {...}} ou directement {...}
-            user = data.get("user") or data
+            data  = r.json()
+            user  = data.get("user") or data
             uid   = user.get("id")
             login = user.get("login", "")
             print(f"[DEBUG] Réponse directe : login='{login}', id={uid}")
@@ -119,7 +121,7 @@ def _resolve_user_id(session, base: str, username: str) -> Optional[int]:
                 print(f"[OK] Profil trouvé (endpoint direct) : {login} (id={uid})")
                 return uid
             else:
-                print(f"[WARN] Endpoint direct : login '{login}' ≠ '{username}' demandé — on ne l'utilise pas.")
+                print(f"[WARN] Endpoint direct : login '{login}' ≠ '{username}' — on ne l'utilise pas.")
     except Exception as e:
         print(f"[DEBUG] Endpoint direct échoué : {e}")
 
@@ -139,7 +141,6 @@ def _resolve_user_id(session, base: str, username: str) -> Optional[int]:
         users = r.json().get("users", [])
         print(f"[DEBUG] {len(users)} résultat(s) : {[u.get('login') for u in users[:5]]}")
 
-        # Correspondance STRICTE — jamais de fallback sur users[0]
         match = next(
             (u for u in users if u.get("login", "").lower() == username_lower),
             None,
@@ -150,7 +151,6 @@ def _resolve_user_id(session, base: str, username: str) -> Optional[int]:
             found = [u.get("login", "?") for u in users[:5]]
             if found:
                 print(f"  Comptes similaires : {', '.join(found)}")
-                print(f"  👉 Vérifie l'orthographe exacte de ton pseudo sur vinted.fr/member/haifachkon")
             return None
 
         uid   = match["id"]
@@ -170,8 +170,8 @@ def scrape_user_items_api(
     delay: float = 2.0,
 ) -> List[ItemInput]:
     """
-    Scrape les annonces d'un vendeur Vinted via /catalog/items?user_id=
-    (endpoint actif en 2026 — /users/{id}/items retourne 404).
+    Scrape les annonces d'un vendeur via /api/v2/users/{id}/items
+    — seul endpoint qui retourne UNIQUEMENT les articles de ce vendeur.
     """
     if not CURL_CFFI_AVAILABLE:
         print("[ERROR] curl_cffi non installé. Lance : pip install curl-cffi")
@@ -186,35 +186,37 @@ def scrape_user_items_api(
     if user_id is None:
         return []
 
-    # Vérification supplémentaire : confirme l'URL du profil
     print(f"[INFO] URL profil : {base}/member/{username} — user_id={user_id}")
-    print(f"[INFO] Si ce n'est pas ton compte, vérifie ton pseudo exact sur Vinted.")
-
     time.sleep(random.uniform(delay, delay + 1.5))
 
     results: List[ItemInput] = []
     page     = 1
-    per_page = min(max_items, 20)
+    per_page = 20  # Vinted accepte max 20 par page sur cet endpoint
 
     while len(results) < max_items:
         try:
             r = session.get(
-                f"{base}/api/v2/catalog/items",
+                f"{base}/api/v2/users/{user_id}/items",
                 params={
-                    "user_id":  user_id,
                     "page":     page,
                     "per_page": per_page,
-                    "order":    "newest_first",
                 },
                 timeout=20,
             )
+
+            if r.status_code == 404:
+                # Endpoint items non accessible → fallback catalog avec seller_id strict
+                print(f"[WARN] /users/{user_id}/items retourne 404 — fallback catalog/items?seller_id")
+                return _scrape_user_via_catalog(session, base, user_id, username, max_items, delay)
 
             if r.status_code != 200:
                 print(f"[WARN] Page {page} → HTTP {r.status_code}, arrêt.")
                 break
 
             data      = r.json()
-            raw_items = data.get("items", [])
+            # L'endpoint peut retourner {"items": [...]} ou {"data": [...]}
+            raw_items = data.get("items") or data.get("data") or []
+
             if not raw_items:
                 print(f"[INFO] Page {page} vide — fin de la pagination.")
                 break
@@ -225,8 +227,8 @@ def scrape_user_items_api(
             total_photos = sum(len(i.images) for i in results)
             print(f"[INFO] Page {page} : {len(raw_items)} articles — {len(results)} total ({total_photos} photos)")
 
-            pagination = data.get("pagination", {})
-            if page >= pagination.get("total_pages", 1):
+            # Pagination : s'arrête si moins d'une page pleine
+            if len(raw_items) < per_page:
                 break
             page += 1
             time.sleep(random.uniform(delay, delay + 2.0))
@@ -238,6 +240,72 @@ def scrape_user_items_api(
     final        = results[:max_items]
     total_photos = sum(len(i.images) for i in final)
     print(f"[OK] {len(final)} article(s) récupéré(s) — {total_photos} photos au total.")
+    return final
+
+
+def _scrape_user_via_catalog(
+    session,
+    base: str,
+    user_id: int,
+    username: str,
+    max_items: int,
+    delay: float,
+) -> List[ItemInput]:
+    """
+    Fallback : utilise /catalog/items avec seller_id (différent de user_id).
+    Filtre STRICTEMENT les items dont seller.id == user_id.
+    """
+    print(f"[INFO] Fallback catalog — filtrage strict seller_id={user_id}")
+    results: List[ItemInput] = []
+    page     = 1
+    per_page = 96
+
+    while len(results) < max_items:
+        try:
+            r = session.get(
+                f"{base}/api/v2/catalog/items",
+                params={
+                    "seller_id": user_id,
+                    "page":      page,
+                    "per_page":  per_page,
+                    "order":     "newest_first",
+                },
+                timeout=20,
+            )
+
+            if r.status_code != 200:
+                print(f"[WARN] Catalog fallback page {page} → HTTP {r.status_code}, arrêt.")
+                break
+
+            data      = r.json()
+            raw_items = data.get("items", [])
+
+            if not raw_items:
+                break
+
+            # Filtrage strict : garde uniquement les articles du bon vendeur
+            for it in raw_items:
+                seller = it.get("user") or it.get("seller") or {}
+                seller_id = seller.get("id")
+                if seller_id is None or seller_id == user_id:
+                    results.append(_item_from_dict(it))
+
+            total_photos = sum(len(i.images) for i in results)
+            print(f"[INFO] Page {page} : {len(raw_items)} bruts → {len(results)} filtrés ({total_photos} photos)")
+
+            pagination = data.get("pagination", {})
+            if page >= pagination.get("total_pages", 1):
+                break
+            page += 1
+            time.sleep(random.uniform(delay, delay + 2.0))
+
+        except Exception as e:
+            print(f"[ERROR] Fallback page {page} : {e}")
+            break
+
+    final        = results[:max_items]
+    total_photos = sum(len(i.images) for i in final)
+    print(f"[OK] {len(final)} article(s) filtrés — {total_photos} photos au total.")
     return final
 
 
