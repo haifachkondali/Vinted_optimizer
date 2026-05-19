@@ -1,7 +1,18 @@
-vinted_scraper==2.4.0
-rich>=13.0.0
-typer>=0.12.0
-google-genai>=0.1.0
-python-dotenv>=1.0.0
-cloudscraper>=1.2.71
-requests>=2.28.0
+# Vinted Optimizer — dépendances
+
+# Interface CLI
+typer[all]>=0.12
+rich>=13.7
+
+# Scraping (bypass Datadome + TLS fingerprinting)
+curl-cffi>=0.7
+
+# Parsing export RGPD
+beautifulsoup4>=4.12
+lxml>=5.0
+
+# IA (optionnel — titres et descriptions)
+google-genai>=1.0
+
+# Environnement
+python-dotenv>=1.0
